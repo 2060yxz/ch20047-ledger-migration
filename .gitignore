@@ -1,0 +1,9 @@
+# 构建产物
+bin/
+obj/
+# 判分器日志与临时包目录
+docs/verify/
+# 参考解覆盖脚本留下的基线备份
+env/.baseline-backup/
+# 探针临时备份
+*.probe-backup

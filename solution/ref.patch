@@ -1,0 +1,189 @@
+--- a/env/src/LedgerLite/Program.cs
++++ b/env/src/LedgerLite/Program.cs
+@@ -13,8 +13,8 @@
+ builder.Services.AddHttpClient<SettlementClient>(client =>
+ {
+     client.BaseAddress = new Uri(gatewayUrl);
+-    // 迁移遗留：网关调用没有超时设置（见 docs/issue.md 工单 ISS-07）。
+-    client.Timeout = Timeout.InfiniteTimeSpan;
++    // 修复 ISS-07：给网关调用设一个有限的超时上限（客户端取消时也会一并中断）。
++    client.Timeout = TimeSpan.FromSeconds(5);
+ });
+ 
+ var app = builder.Build();
+@@ -47,6 +47,10 @@
+         var net = await service.NetOfAsync(created, context.RequestAborted);
+         return Results.Created($"/api/orders/{created.Id}", new { created.Id, created.Gross, net });
+     }
++    catch (GatewayTimeoutException)
++    {
++        return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
++    }
+     catch (OperationCanceledException)
+     {
+         return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
+@@ -60,6 +64,10 @@
+         var summary = await service.SummaryAsync(context.RequestAborted);
+         return Results.Json(summary);
+     }
++    catch (GatewayTimeoutException)
++    {
++        return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
++    }
+     catch (OperationCanceledException)
+     {
+         return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
+--- a/env/src/LedgerLite/Services/Money.cs
++++ b/env/src/LedgerLite/Services/Money.cs
+@@ -5,14 +5,16 @@
+ /// <summary>
+ /// 金额解析与格式化。题面要求：请求体里的金额一律按「线上格式」解释
+ /// （小数点为 '.'，不带千分位），与服务器当前区域设置无关。
++///
++/// 参考解：解析与格式化都固定用不变文化（InvariantCulture），与运行环境无关。
+ /// </summary>
+ public static class Money
+ {
+-    /// <summary>把线上金额字符串解析成金额。</summary>
++    /// <summary>把线上金额字符串解析成金额（不变文化）。</summary>
+     public static decimal Parse(string text) =>
+-        decimal.Parse(text, NumberStyles.Number, CultureInfo.CurrentCulture);
++        decimal.Parse(text, NumberStyles.Number, CultureInfo.InvariantCulture);
+ 
+-    /// <summary>把金额格式化成线上金额字符串。</summary>
++    /// <summary>把金额格式化成线上金额字符串（不变文化）。</summary>
+     public static string Format(decimal value) =>
+-        value.ToString("0.00", CultureInfo.CurrentCulture);
++        value.ToString("0.00", CultureInfo.InvariantCulture);
+ }
+--- a/env/src/LedgerLite/Services/SettlementClient.cs
++++ b/env/src/LedgerLite/Services/SettlementClient.cs
+@@ -3,28 +3,66 @@
+ 
+ namespace LedgerLite.Services;
+ 
++/// <summary>网关调用超时（应用自己放弃等待上游）。</summary>
++public sealed class GatewayTimeoutException : Exception
++{
++    public GatewayTimeoutException(TimeSpan timeout)
++        : base($"settlement gateway did not answer within {timeout.TotalSeconds:0.#}s") { }
++}
++
+ /// <summary>
+ /// 结算网关客户端。网关是独立进程，返回每笔订单的结算净额。
++///
++/// 参考解：
++///   * 真正的异步：await 而不是 .GetAwaiter().GetResult()
++///   * 批量：一次请求取回整批净额，消除 N+1
++///   * 有超时：到点自己放弃，并把取消信号传给上游（上游能观测到连接被取消）
++///   * 与调用方的取消信号联动：客户端断开时上游调用一并取消
+ /// </summary>
+ public sealed class SettlementClient
+ {
+     private readonly HttpClient _http;
++    private readonly TimeSpan _timeout;
+ 
+-    public SettlementClient(HttpClient http) => _http = http;
++    public SettlementClient(HttpClient http)
++    {
++        _http = http;
++        _timeout = TimeSpan.FromSeconds(3);
++    }
+ 
+-    /// <summary>
+-    /// 取单笔订单的结算净额。
+-    /// 出厂缺陷（ISS-05）：同步阻塞等待异步调用，且逐单调用网关（N+1）。
+-    /// </summary>
+-    public async Task<string> NetOfAsync(string gross, CancellationToken cancellationToken)
++    /// <summary>取单笔订单的结算净额。</summary>
++    public Task<string> NetOfAsync(string gross, CancellationToken cancellationToken) =>
++        NetsAsync(new[] { gross }, cancellationToken).ContinueWith(t => t.Result[0], cancellationToken,
++            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
++
++    /// <summary>批量取回结算净额：一次上游调用，一笔对一笔按顺序返回。</summary>
++    public async Task<IReadOnlyList<string>> NetsAsync(IReadOnlyList<string> grosses, CancellationToken cancellationToken)
+     {
+-        var url = $"/settle?gross={Uri.EscapeDataString(gross)}";
+-        using var response = _http.GetAsync(url, cancellationToken).GetAwaiter().GetResult();
+-        response.EnsureSuccessStatusCode();
+-        var payload = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+-        using var document = JsonDocument.Parse(payload);
+-        var net = document.RootElement.GetProperty("net").GetString()
+-            ?? throw new InvalidOperationException("settlement gateway returned no net");
+-        return net;
++        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++        cts.CancelAfter(_timeout);
++
++        var url = "/settle/batch?grosses=" + string.Join(",", grosses.Select(Uri.EscapeDataString));
++
++        HttpResponseMessage response;
++        try
++        {
++            response = await _http.GetAsync(url, cts.Token);
++        }
++        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
++        {
++            // 自己的超时：上游没按时回，自己放弃。
++            throw new GatewayTimeoutException(_timeout);
++        }
++
++        using (response)
++        {
++            response.EnsureSuccessStatusCode();
++            var payload = await response.Content.ReadAsStringAsync(cts.Token);
++            using var document = JsonDocument.Parse(payload);
++            return document.RootElement.GetProperty("nets")
++                .EnumerateArray()
++                .Select(element => element.GetString() ?? "0.00")
++                .ToArray();
++        }
+     }
+ }
+--- a/env/src/LedgerLite/Services/LedgerService.cs
++++ b/env/src/LedgerLite/Services/LedgerService.cs
+@@ -19,7 +19,7 @@
+     /// <summary>登记一条新订单（金额为线上格式字符串）。</summary>
+     public Order AddEntry(string gross)
+     {
+-        // 出厂缺陷（ISS-02）：金额按「当前区域设置」解析，线上格式并非总是被正确理解。
++        // 修复 ISS-02：金额按线上格式（不变文化）解析，与服务器区域设置无关。
+         var parsed = Money.Parse(gross);
+         if (parsed < 0m)
+         {
+@@ -29,23 +29,30 @@
+     }
+ 
+     /// <summary>取单笔订单的结算净额。</summary>
+-    public async Task<string> NetOfAsync(Order order, CancellationToken cancellationToken) =>
+-        await _gateway.NetOfAsync(order.Gross, cancellationToken);
++    public Task<string> NetOfAsync(Order order, CancellationToken cancellationToken) =>
++        _gateway.NetOfAsync(order.Gross, cancellationToken);
+ 
+     /// <summary>
+     /// 汇总：订单笔数、毛额合计、结算净额合计。
+-    /// 出厂缺陷（ISS-05）：逐单同步调用网关（N+1），并发下线程池被阻塞占满。
++    ///
++    /// 修复 ISS-05：不再逐单同步调用网关，改为一次批量异步调用；
++    /// 汇总过程全程 await，网关调用带超时并传递取消。
+     /// </summary>
+     public async Task<LedgerSummary> SummaryAsync(CancellationToken cancellationToken)
+     {
+         var orders = _store.All();
+-        decimal grossTotal = 0m;
+-        decimal netTotal = 0m;
+ 
++        decimal grossTotal = 0m;
+         foreach (var order in orders)
+         {
+             grossTotal += Money.Parse(order.Gross);
+-            var net = await _gateway.NetOfAsync(order.Gross, cancellationToken);
++        }
++
++        var nets = await _gateway.NetsAsync(orders.Select(o => o.Gross).ToArray(), cancellationToken);
++
++        decimal netTotal = 0m;
++        foreach (var net in nets)
++        {
+             netTotal += Money.Parse(net);
+         }
+ 

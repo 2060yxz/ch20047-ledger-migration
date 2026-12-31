@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>LedgerLite</RootNamespace>
+    <AssemblyName>LedgerLite</AssemblyName>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <!--
+    出厂工程刻意不引用任何 NuGet 包：仅凭 .NET 8 SDK 即可离线还原与构建
+    （见 ../../nuget.config 清空了全部包源）。
+  -->
+</Project>

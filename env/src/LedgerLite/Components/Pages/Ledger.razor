@@ -1,0 +1,47 @@
+@page "/"
+@namespace LedgerLite.Components.Pages
+@inject LedgerService Service
+
+<h1>LedgerLite 台账</h1>
+
+@if (_summary is null)
+{
+    <p role="alert">汇总读取失败：@_error</p>
+}
+else
+{
+    <p id="summary-count">订单笔数：@_summary.Count</p>
+    <p id="summary-gross">毛额合计：@_summary.GrossTotal</p>
+    <p id="summary-net">结算净额合计：@_summary.NetTotal @_summary.Currency</p>
+
+    <table id="orders">
+        <thead>
+            <tr><th>订单号</th><th>毛额</th></tr>
+        </thead>
+        <tbody>
+            @foreach (var order in _orders)
+            {
+                <tr><td>@order.Id</td><td>@order.Gross</td></tr>
+            }
+        </tbody>
+    </table>
+}
+
+@code {
+    private IReadOnlyList<Order> _orders = Array.Empty<Order>();
+    private LedgerSummary? _summary;
+    private string? _error;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _orders = Service.Orders();
+        try
+        {
+            _summary = await Service.SummaryAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _error = ex.GetType().Name;
+        }
+    }
+}

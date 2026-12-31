@@ -1,0 +1,10 @@
+@namespace LedgerLite.Components
+<Router AppAssembly="typeof(Program).Assembly">
+    <Found Context="routeData">
+        <RouteView RouteData="routeData" />
+        <FocusOnNavigate RouteData="routeData" Selector="h1" />
+    </Found>
+    <NotFound>
+        <p role="alert">没有这个页面。</p>
+    </NotFound>
+</Router>
